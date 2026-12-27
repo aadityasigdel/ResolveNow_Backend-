@@ -21,6 +21,8 @@ const {
     updateComplaint,
     deleteComplaint,
 } = require("../../controllers/Admin/ComplaintManagement");
+const { assignComplaint } = require("../../services/complaintAssignment");
+const { getComplaintStatusHistory } = require("../../services/complaintLifecycle");
 
 const {
     generateReportSnapshot, getAllReports, deleteReportSnapshot
@@ -74,6 +76,49 @@ router.get("/complaints", authenticateToken, requireAdmin, async (req, res) => {
     }
 });
 
+router.get("/organizations/verifications", authenticateToken, requireAdmin, async (req, res) => {
+    const result = await require("../../db").query(
+        `SELECT user_id, name, email, org_type, org_description,
+                verification_document_url, organization_verification_status,
+                verification_review_note, created_at
+         FROM users WHERE role = 'organization'
+         ORDER BY CASE organization_verification_status WHEN 'pending_verification' THEN 0 ELSE 1 END, created_at DESC`
+    );
+    return res.json({ success: true, organizations: result.rows });
+});
+
+router.patch("/organizations/:id/verification", authenticateToken, requireAdmin, async (req, res) => {
+    const organizationId = Number(req.params.id);
+    const status = req.body?.status;
+    const allowed = ['pending_verification', 'under_review', 'verified', 'rejected', 'suspended'];
+    if (!Number.isInteger(organizationId) || !allowed.includes(status)) {
+        return res.status(400).json({ success: false, message: 'Invalid organization or verification status' });
+    }
+    const result = await require("../../db").query(
+        `UPDATE users SET organization_verification_status = $1,
+                verification_reviewed_by = $2, verification_reviewed_at = NOW(),
+                verification_review_note = $3
+         WHERE user_id = $4 AND role = 'organization'
+         RETURNING user_id, name, email, organization_verification_status,
+                   verification_review_note, verification_reviewed_at`,
+        [status, req.user.user_id, typeof req.body.note === 'string' ? req.body.note.trim() : null, organizationId]
+    );
+    if (result.rowCount === 0) return res.status(404).json({ success: false, message: 'Organization not found' });
+    return res.json({ success: true, organization: result.rows[0] });
+});
+
+// Get complaint status history before the generic :id route.
+router.get("/complaints/:id/history", authenticateToken, requireAdmin, async (req, res) => {
+    const id = parseInt(req.params.id, 10);
+    if (Number.isNaN(id)) return res.status(400).json({ success: false, message: "Invalid complaint ID" });
+    try {
+        const history = await getComplaintStatusHistory(id);
+        return res.json({ success: true, history });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: "Unable to load complaint history" });
+    }
+});
+
 // Get complaint by ID
 router.get(
     "/complaints/:id",
@@ -121,7 +166,48 @@ router.put(
 
             res.json({ success: true, complaint: updatedComplaint });
         } catch (err) {
+            if (err.code === "INVALID_COMPLAINT_TRANSITION") {
+                return res.status(409).json({ success: false, message: err.message });
+            }
+            if (err.code === "COMPLAINT_NOT_FOUND") {
+                return res.status(404).json({ success: false, message: err.message });
+            }
             res.status(500).json({ success: false, message: "Unable to update complaint right now. Please try again." });
+        }
+    },
+);
+
+// Assign a complaint to an active organization or administrator.
+router.post(
+    "/complaints/:id/assign",
+    authenticateToken,
+    requireAdmin,
+    async (req, res) => {
+        try {
+            const complaintId = parseInt(req.params.id, 10);
+            const assigneeId = parseInt(req.body.assigneeId, 10);
+            if (Number.isNaN(complaintId) || Number.isNaN(assigneeId)) {
+                return res.status(400).json({ success: false, message: "Valid complaint ID and assigneeId are required" });
+            }
+
+            const assignment = await assignComplaint({
+                complaintId,
+                assigneeId,
+                assignedBy: req.user.user_id,
+                reason: typeof req.body.reason === "string" ? req.body.reason.trim() : null,
+            });
+            return res.status(201).json({ success: true, assignment });
+        } catch (err) {
+            const statusByCode = {
+                COMPLAINT_NOT_FOUND: 404,
+                ASSIGNEE_NOT_FOUND: 404,
+                INVALID_ASSIGNMENT_INPUT: 400,
+                INVALID_ASSIGNEE: 422,
+            };
+            return res.status(statusByCode[err.code] || 500).json({
+                success: false,
+                message: statusByCode[err.code] ? err.message : "Unable to assign complaint right now.",
+            });
         }
     },
 );
@@ -550,6 +636,7 @@ router.get(
             const page = parseInt(req.query.page, 10) || 1;
             const limit = parseInt(req.query.limit, 10) || 20;
             const status = (req.query.status || "open").toString();
+            const userId = req.query.userId;
 
             if (page < 1 || limit < 1 || limit > 100) {
                 return res.status(400).json({
@@ -558,7 +645,7 @@ router.get(
                 });
             }
 
-            const { flags, total } = await listComplaintFlags(page, limit, status);
+            const { flags, total } = await listComplaintFlags(page, limit, status, userId);
 
             return res.json({
                 success: true,

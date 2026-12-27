@@ -10,7 +10,9 @@ const getAllUsers = async (page = 1, limit = 10, filters = {}) => {
 
   let query = `
     SELECT 
-      user_id, name, email, role, is_blocked, is_active, contact_number, address, org_type, org_description, bio, created_at 
+      user_id, name, email, role, is_blocked, is_active, contact_number, address, org_type, org_description, bio, created_at,
+      (SELECT COUNT(*)::int FROM complaint_flag cf WHERE cf.flagger_user_id = users.user_id) AS moderation_reports_made
+      ,(SELECT COUNT(*)::int FROM complaint_flag cf WHERE cf.flagger_user_id = users.user_id AND COALESCE(cf.status, 'pending') = 'pending') AS moderation_reports_pending
       FROM users
       WHERE 1=1
   `;
@@ -50,7 +52,25 @@ const getAllUsers = async (page = 1, limit = 10, filters = {}) => {
 const getUserById = async (user_id) => {
   const res = await pool.query(
     `SELECT 
-      user_id, name, email, role, is_blocked, is_active, contact_number, address, org_type, org_description, bio, 
+      user_id, name, email, role, is_blocked, is_active, contact_number, address, org_type, org_description, bio,
+      organization_verification_status, verification_document_url, verification_review_note,
+      (SELECT COUNT(*)::int FROM complaint c WHERE c.user_id = users.user_id) AS complaints_submitted,
+      (SELECT COUNT(*)::int FROM complaint_report cr WHERE cr.organization_id = users.user_id) AS reports_received,
+      (SELECT COUNT(*)::int FROM complaint_flag cf WHERE cf.flagger_user_id = users.user_id) AS moderation_reports_made,
+      COALESCE((SELECT json_agg(activity ORDER BY activity.submitted_at DESC)
+        FROM (SELECT c.complaint_id, c.title, c.status, c.submission_date AS submitted_at
+              FROM complaint c WHERE c.user_id = users.user_id
+              ORDER BY c.submission_date DESC LIMIT 5) activity), '[]'::json) AS recent_complaints,
+      COALESCE((SELECT json_agg(activity ORDER BY activity.reported_at DESC)
+        FROM (SELECT cr.complaint_id, c.title, cr.status, cr.created_at AS reported_at
+              FROM complaint_report cr JOIN complaint c ON c.complaint_id = cr.complaint_id
+              WHERE cr.organization_id = users.user_id
+              ORDER BY cr.created_at DESC LIMIT 5) activity), '[]'::json) AS recent_reports,
+      COALESCE((SELECT json_agg(activity ORDER BY activity.flagged_at DESC)
+        FROM (SELECT cf.flag_id, cf.complaint_id, cf.reason, cf.status, cf.created_at AS flagged_at, c.title
+              FROM complaint_flag cf JOIN complaint c ON c.complaint_id = cf.complaint_id
+              WHERE cf.flagger_user_id = users.user_id
+              ORDER BY cf.created_at DESC LIMIT 5) activity), '[]'::json) AS recent_moderation_reports,
       CASE WHEN avatar IS NOT NULL THEN encode(avatar, 'base64') ELSE NULL END AS avatar, created_at
       FROM users
       WHERE user_id = $1`,
@@ -108,7 +128,17 @@ const updateUser = async (user_id, data, adminId) => {
 // Change Role
 const switchRole = async (user_id, role, adminId) => {
   const res = await pool.query(
-    `UPDATE users SET role=$1 WHERE user_id=$2 RETURNING user_id, name, email, role`,
+    `UPDATE users
+     SET role = $1,
+         organization_verification_status = CASE
+           WHEN $1 = 'organization' THEN 'pending_verification'
+           ELSE organization_verification_status
+         END,
+         verification_reviewed_by = CASE WHEN $1 = 'organization' THEN NULL ELSE verification_reviewed_by END,
+         verification_reviewed_at = CASE WHEN $1 = 'organization' THEN NULL ELSE verification_reviewed_at END,
+         verification_review_note = CASE WHEN $1 = 'organization' THEN NULL ELSE verification_review_note END
+     WHERE user_id=$2
+     RETURNING user_id, name, email, role, organization_verification_status`,
     [role, user_id]
   );
   

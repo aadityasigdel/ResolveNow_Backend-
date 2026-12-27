@@ -1,10 +1,16 @@
 const pool = require("../../db");
 const logAdminAction = require("../../utils/adminLogger");
+const { extractImageUrl, createSignedImageUrl } = require("../../utils/cloudinary");
+const { transitionComplaint } = require("../../services/complaintLifecycle");
+const { getCachedJson, setCachedJson } = require("../../utils/redisClient");
 
 
 // Get all complaints 
 const getAllComplaints = async (page = 1, limit = 10, filters = {}) => {
     const { search, status, category, date } = filters;
+    const cacheKey = `admin:complaints:${JSON.stringify({ page, limit, search, status, category, date })}`;
+    const cached = await getCachedJson(cacheKey);
+    if (cached) return cached;
     const offset = (page - 1) * limit;
 
     let query = `
@@ -39,8 +45,6 @@ const getAllComplaints = async (page = 1, limit = 10, filters = {}) => {
     }
 
     if (date) {
-        const today = new Date();
-        let dateValue;
         if (date === "today") {
             query += ` AND submission_date >= CURRENT_DATE`;
         } else if (date === "week") {
@@ -59,10 +63,12 @@ const getAllComplaints = async (page = 1, limit = 10, filters = {}) => {
     const complaintsResult = await pool.query(query, values);
     const totalResult = await pool.query(countQuery, countValues);
 
-    return {
+    const response = {
         complaints: complaintsResult.rows,
         total: parseInt(totalResult.rows[0].count, 10),
     };
+    await setCachedJson(cacheKey, response, 20);
+    return response;
 };
 
 // Get single complaint 
@@ -70,6 +76,7 @@ const getComplaintById = async (id) => {
     const query = `
         SELECT 
             c.*,
+            c.img_proof_public_id,
             (CASE WHEN c.img_proof IS NOT NULL THEN encode(c.img_proof, 'base64') ELSE NULL END) AS img_proof_base64,
             u.name AS user_name,
             u.email AS user_email,
@@ -83,8 +90,18 @@ const getComplaintById = async (id) => {
     `;
 
     const { rows } = await pool.query(query, [id]);
+    const row = rows[0] || null;
+    if (row && row.img_proof) {
+        const url = row.img_proof_public_id
+            ? createSignedImageUrl(row.img_proof_public_id)
+            : extractImageUrl(row.img_proof);
+        if (url) {
+            row.img_proof_base64 = url;
+        }
+    }
+    delete row?.img_proof_public_id;
 
-    return rows[0] || null;
+    return row;
 };
 
 // Update complaint
@@ -101,6 +118,26 @@ const updateComplaint = async (id, data, adminId) => {
         img_proof,
         resolution_date
     } = data;
+
+    // Status changes are handled by the lifecycle service so invalid transitions
+    // cannot bypass history/audit recording through the generic admin update API.
+    let lifecycleUpdated = null;
+    if (status !== undefined && status !== null && status !== "") {
+        lifecycleUpdated = await transitionComplaint({
+            complaintId: Number(id),
+            toStatus: status,
+            actorId: Number(adminId),
+            reason: data.reason || data.statusReason || null,
+            fields: { title, description, category, priority, latitude, longitude, address, img_proof },
+        });
+    }
+
+    if (lifecycleUpdated) {
+        if (adminId) {
+            await logAdminAction(adminId, 'UPDATE_COMPLAINT', `Updated complaint #${id} with status: ${status}`);
+        }
+        return lifecycleUpdated;
+    }
 
     const query = `
         UPDATE complaint
@@ -124,7 +161,9 @@ const updateComplaint = async (id, data, adminId) => {
         description ?? null,
         category ?? null,
         priority ?? null,
-        status ?? null,
+        // The lifecycle service already performs the status update. Keeping this
+        // null prevents the legacy query from issuing a second status mutation.
+        null,
         latitude ?? null,
         longitude ?? null,
         address ?? null,
@@ -139,7 +178,7 @@ const updateComplaint = async (id, data, adminId) => {
         await logAdminAction(adminId, 'UPDATE_COMPLAINT', `Updated complaint #${id} with status: ${status || 'unchanged'}`);
     }
 
-    return rows[0] || null;
+    return rows[0] || lifecycleUpdated || null;
 };
 
 

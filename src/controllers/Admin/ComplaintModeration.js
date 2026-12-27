@@ -9,7 +9,7 @@ const ALLOWED_DECISIONS = new Set([
 ]);
 
 //get all complaint flag
-const listComplaintFlags = async (page = 1, limit = 20, status = "open") => {
+const listComplaintFlags = async (page = 1, limit = 20, status = "open", flaggerUserId = null) => {
   const offset = (page - 1) * limit;
 
   const baseParams = [];
@@ -18,6 +18,11 @@ const listComplaintFlags = async (page = 1, limit = 20, status = "open") => {
   if (status && status !== "all") {
     whereClause = "WHERE cf.status = $1";
     baseParams.push(status);
+  }
+  if (Number.isInteger(Number(flaggerUserId))) {
+    whereClause += whereClause ? " AND" : "WHERE";
+    whereClause += ` cf.flagger_user_id = $${baseParams.length + 1}`;
+    baseParams.push(Number(flaggerUserId));
   }
 
   const listParams = [...baseParams, limit, offset];

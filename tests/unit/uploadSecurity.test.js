@@ -16,9 +16,6 @@ const {
     detectImageMime,
     verifyImageBuffer,
     sanitizeImage,
-    DEFAULT_MAX_FILE_SIZE,
-    DEFAULT_MAX_DIMENSION,
-    DEFAULT_MAX_PIXELS
 } = require("../../src/middleware/uploadSecurity");
 
 // Setup Express app mirroring production route tree
@@ -134,7 +131,7 @@ describe("P0-G: Backend Upload Security & Hardening Test Suite", () => {
         });
 
         pool.connect = vi.fn().mockResolvedValue({
-            query: vi.fn().mockImplementation((query, values) => {
+            query: vi.fn().mockImplementation((query) => {
                 const sql = typeof query === "string" ? query : (query.text || "");
                 if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") {
                     return Promise.resolve();

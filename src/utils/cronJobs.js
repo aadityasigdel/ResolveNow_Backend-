@@ -1,7 +1,58 @@
 const cron = require('node-cron');
 const pool = require('../db');
+const { processNotificationOutbox } = require('./notificationOutboxWorker');
+
+const processSlaEscalations = async () => {
+    const client = await pool.connect();
+    try {
+        await client.query('BEGIN');
+        const overdue = await client.query(
+            `UPDATE complaint c
+             SET sla_escalated_at = NOW()
+             WHERE c.sla_due_at IS NOT NULL
+               AND c.sla_due_at < NOW()
+               AND c.sla_escalated_at IS NULL
+               AND c.status NOT IN ('Resolved', 'Declined')
+             RETURNING c.complaint_id, c.user_id, c.current_assignee_id, c.title, c.priority`
+        );
+
+        for (const complaint of overdue.rows) {
+            const recipient = complaint.current_assignee_id || complaint.user_id;
+            const message = `SLA escalation: complaint #${complaint.complaint_id} (${complaint.priority}) is overdue`;
+            await client.query(
+                `INSERT INTO notification_outbox
+                 (event_type, aggregate_type, aggregate_id, recipient_user_id, payload)
+                 VALUES ('SLA_ESCALATED', 'complaint', $1, $2, $3::jsonb)`,
+                [complaint.complaint_id, recipient, JSON.stringify({ priority: complaint.priority, title: complaint.title, message })]
+            );
+        }
+        await client.query('COMMIT');
+        return overdue.rowCount;
+    } catch (error) {
+        await client.query('ROLLBACK');
+        throw error;
+    } finally {
+        client.release();
+    }
+};
 
 const startHighUrgencyReminders = () => {
+    cron.schedule('* * * * *', async () => {
+        try {
+            await processNotificationOutbox(50);
+        } catch (error) {
+            console.error('Notification outbox worker failed:', error.message);
+        }
+    });
+
+    cron.schedule('*/15 * * * *', async () => {
+        try {
+            await processSlaEscalations();
+        } catch (error) {
+            console.error('SLA escalation worker failed:', error.message);
+        }
+    });
+
     cron.schedule('0 8 * * *', async () => {
         const client = await pool.connect();
 
@@ -78,4 +129,4 @@ const startHighUrgencyReminders = () => {
     });
 };
 
-module.exports = { startHighUrgencyReminders };
+module.exports = { startHighUrgencyReminders, processSlaEscalations };

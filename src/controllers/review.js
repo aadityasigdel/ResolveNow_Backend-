@@ -1,4 +1,5 @@
 const pool = require("../db");
+const { extractImageUrl } = require("../utils/cloudinary");
 
 
 // get complaints Review
@@ -27,7 +28,7 @@ const getComplaintReviewsByComplaintId = async (req, res) => {
             SELECT 
                 r.report_status,
                 r.decline_reason as decline_message,
-                CASE WHEN r.img_proof IS NOT NULL THEN encode(r.img_proof, 'base64') ELSE NULL END AS img_proof,
+                r.img_proof AS raw_img_proof,
                 u.name AS organization_name
             FROM complaint_report r
             JOIN users u ON r.organization_id = u.user_id
@@ -38,6 +39,17 @@ const getComplaintReviewsByComplaintId = async (req, res) => {
             `,
             [complaintId]
         );
+
+        const reportRow = reportResult.rows[0] || null;
+        if (reportRow) {
+            const url = extractImageUrl(reportRow.raw_img_proof);
+            reportRow.img_proof = url
+                ? url
+                : reportRow.raw_img_proof
+                  ? reportRow.raw_img_proof.toString("base64")
+                  : null;
+            delete reportRow.raw_img_proof;
+        }
 
         const result = await pool.query(
             `
@@ -63,7 +75,7 @@ const getComplaintReviewsByComplaintId = async (req, res) => {
             total: totalResult.rows[0]?.total || 0,
             count: result.rowCount,
             data: result.rows,
-            report: reportResult.rows[0] || null,
+            report: reportRow,
         });
 
     } catch (error) {

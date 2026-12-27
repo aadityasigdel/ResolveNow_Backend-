@@ -140,9 +140,7 @@ const adminData = async () => {
             description: n.description,
             userName: n.user_name || "Unknown User",
             time: formattedTime,
-            type: "info",
-            gradientFrom: "#4f46e5",
-            gradientTo: "#3b82f6"
+            type: "info"
         };
     });
 

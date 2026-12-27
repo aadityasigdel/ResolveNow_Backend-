@@ -11,7 +11,37 @@ const {
     declineReport,
 } = require("../../controllers/Organization/DeclineComplaint");
 
-const { getOrgById, updateOrgProfile } = require("../../controllers/Organization/OrgProfile")
+const { getOrgById } = require("../../controllers/Organization/OrgProfile")
+const { createUploadMiddleware } = require("../../middleware/uploadSecurity");
+const { uploadImageAsset } = require("../../utils/cloudinary");
+
+const uploadVerificationDocument = createUploadMiddleware("verification_document", {
+    maxFileSize: 5 * 1024 * 1024,
+    maxWidth: 4096,
+    maxHeight: 4096,
+});
+
+// Organization applicants submit an image of their registration/license document.
+router.post("/verification-document", authenticateToken, requireOrganization, uploadVerificationDocument, async (req, res) => {
+    try {
+        if (!req.file) return res.status(400).json({ success: false, message: "Verification document is required" });
+        const asset = await uploadImageAsset(req.file.buffer, "resolvenow/organization-verification");
+        const result = await require("../../db").query(
+            `UPDATE users
+             SET verification_document_url = $1, verification_document_public_id = $2,
+                 organization_verification_status = 'pending_verification',
+                 verification_reviewed_by = NULL, verification_reviewed_at = NULL,
+                 verification_review_note = NULL
+             WHERE user_id = $3 AND role = 'organization'
+             RETURNING user_id, organization_verification_status, verification_document_url`,
+            [asset.secureUrl, asset.publicId, req.user.user_id]
+        );
+        if (!result.rowCount) return res.status(404).json({ success: false, message: "Organization account not found" });
+        return res.json({ success: true, organization: result.rows[0] });
+    } catch (error) {
+        return res.status(500).json({ success: false, message: "Unable to upload verification document" });
+    }
+});
 
 //Get all organization list
 router.get("/all-orgs", authenticateToken, async (req, res) => {

@@ -8,15 +8,53 @@ const { createUser } = require('../../controllers/User');
 const { resetPassword } = require('../../controllers/Auth/ResetPassword');
 const { forgotPassword } = require('../../controllers/Auth/ForgotPassword');
 const { sendEmail } = require("../../utils/sendgridMailer");
-const rateLimit = require('express-rate-limit');
+const { rateLimit } = require('express-rate-limit');
 const logger = require('../../utils/logger');
+const { RedisStore } = require('rate-limit-redis');
+const { createClient } = require('redis');
+
+const ACCESS_TOKEN_TTL = '15m';
+const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+const createAccessToken = (user) => jwt.sign(
+  { user_id: user.user_id, email: user.email, role: user.role },
+  process.env.JWT_SECRET,
+  { expiresIn: ACCESS_TOKEN_TTL }
+);
+
+const createRefreshToken = async (userId, req) => {
+  const rawToken = crypto.randomBytes(48).toString('hex');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  await pool.query(
+    `INSERT INTO refresh_tokens (user_id, token_hash, expires_at, user_agent, ip_address)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [userId, tokenHash, new Date(Date.now() + REFRESH_TOKEN_TTL_MS), req.get('user-agent') || null, req.ip || null]
+  );
+  return rawToken;
+};
 
 //limit 
-const authLimiter = rateLimit({
+const rateLimitRedisClient = process.env.REDIS_URL ? createClient({ url: process.env.REDIS_URL }) : null;
+if (rateLimitRedisClient) {
+  rateLimitRedisClient.on('error', (error) => {
+    logger.warn('Authentication rate-limit Redis error', { error: error.message });
+  });
+  rateLimitRedisClient.connect().catch(() => {});
+}
+
+const authLimiterOptions = {
   windowMs: 15 * 60 * 1000,
   max: 20,
   message: { success: false, message: "Too many login attempts, please try again later." }
-});
+};
+if (rateLimitRedisClient) {
+  authLimiterOptions.store = new RedisStore({
+    sendCommand: (...args) => rateLimitRedisClient.sendCommand(args),
+  });
+}
+const authLimiter = process.env.VITEST
+  ? (req, res, next) => next()
+  : rateLimit(authLimiterOptions);
 
 const mapLoginError = (err) => {
   if (!err) {
@@ -99,22 +137,17 @@ route.post('/login', authLimiter, async (req, res) => {
       });
     }
 
-    const token = jwt.sign(
-      {
-        user_id: user.user_id,
-        email: user.email,
-        role: user.role
-      },
-      process.env.JWT_SECRET,
-      { expiresIn: '3d' }
-    );
+    const token = createAccessToken(user);
+    const refreshToken = await createRefreshToken(user.user_id, req);
 
 
-    const { password: _, ...userWithoutPassword } = user;
+    const userWithoutPassword = { ...user };
+    delete userWithoutPassword.password;
 
     res.status(200).json({
       success: true,
       token,
+      refreshToken,
       user: userWithoutPassword
     });
 
@@ -128,12 +161,70 @@ route.post('/login', authLimiter, async (req, res) => {
   }
 });
 
+// Rotate a refresh token and issue a short-lived access token.
+route.post('/refresh', authLimiter, async (req, res) => {
+  const rawToken = req.body?.refreshToken;
+  if (!rawToken || typeof rawToken !== 'string') {
+    return res.status(400).json({ success: false, message: 'Refresh token is required' });
+  }
+
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await client.query(
+      `SELECT rt.token_id, rt.user_id, u.email, u.role, u.is_blocked
+       FROM refresh_tokens rt JOIN users u ON u.user_id = rt.user_id
+       WHERE rt.token_hash = $1 AND rt.revoked_at IS NULL AND rt.expires_at > NOW()
+       FOR UPDATE`,
+      [tokenHash]
+    );
+    if (result.rowCount === 0) {
+      await client.query('ROLLBACK');
+      return res.status(401).json({ success: false, message: 'Invalid or expired refresh token' });
+    }
+
+    const user = result.rows[0];
+    if (user.is_blocked === true) {
+      await client.query('ROLLBACK');
+      return res.status(403).json({ success: false, message: 'Your account has been blocked. Please contact support.' });
+    }
+    const newRawToken = crypto.randomBytes(48).toString('hex');
+    const newHash = crypto.createHash('sha256').update(newRawToken).digest('hex');
+    await client.query(
+      `UPDATE refresh_tokens SET revoked_at = NOW(), replaced_by_hash = $1 WHERE token_id = $2`,
+      [newHash, user.token_id]
+    );
+    await client.query(
+      `INSERT INTO refresh_tokens (user_id, token_hash, expires_at, user_agent, ip_address)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [user.user_id, newHash, new Date(Date.now() + REFRESH_TOKEN_TTL_MS), req.get('user-agent') || null, req.ip || null]
+    );
+    await client.query('COMMIT');
+    return res.json({ success: true, token: createAccessToken(user), refreshToken: newRawToken });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    return res.status(500).json({ success: false, message: 'Unable to refresh session' });
+  } finally {
+    client.release();
+  }
+});
+
+route.post('/logout', async (req, res) => {
+  const rawToken = req.body?.refreshToken;
+  if (rawToken && typeof rawToken === 'string') {
+    const hash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    await pool.query('UPDATE refresh_tokens SET revoked_at = NOW() WHERE token_hash = $1 AND revoked_at IS NULL', [hash]);
+  }
+  return res.json({ success: true, message: 'Logged out successfully' });
+});
+
 
 
 // Register new user
 route.post('/register', authLimiter, async (req, res) => {
   try {
-    let { name, email, password } = req.body;
+    let { name, email, password, accountType, orgType, orgDescription } = req.body;
 
     if (!name || !email || !password) {
       return res.status(400).json({
@@ -163,8 +254,23 @@ route.post('/register', authLimiter, async (req, res) => {
       });
     }
 
+    const isOrganization = accountType === 'organization';
+    if (accountType && !['user', 'organization'].includes(accountType)) {
+      return res.status(400).json({ success: false, message: "Invalid account type" });
+    }
+    if (isOrganization && (!orgType || !orgDescription)) {
+      return res.status(400).json({
+        success: false,
+        message: "Organization type and description are required"
+      });
+    }
+
     const verificationToken = crypto.randomBytes(32).toString("hex");
-    const user = await createUser(email, password, name, verificationToken);
+    const user = await createUser(email, password, name, verificationToken, {
+      accountType,
+      orgType: typeof orgType === 'string' ? orgType.trim() : null,
+      orgDescription: typeof orgDescription === 'string' ? orgDescription.trim() : null,
+    });
 
     const baseUrl = process.env.FRONTEND_URL;
     const verificationLink = `${baseUrl}login?verified=true&token=${verificationToken}`;
@@ -197,7 +303,9 @@ route.post('/register', authLimiter, async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      message: "User registered successfully. Please check your email to verify your account.",
+      message: isOrganization
+        ? "Organization application submitted. Verify your email; an administrator must approve the organization before it can receive complaints."
+        : "User registered successfully. Please check your email to verify your account.",
       user
     });
 
@@ -231,7 +339,7 @@ route.post("/forgotpassword", authLimiter, async (req, res) => {
       return res.status(400).json({ success: false, message: "Email is required" });
     }
 
-    const token = await forgotPassword(email.trim().toLowerCase());
+    await forgotPassword(email.trim().toLowerCase());
 
     res.json({
       success: true,
@@ -415,9 +523,14 @@ route.post('/google', async (req, res) => {
 
     if (user) {
       await pool.query(
-        'UPDATE users SET istrackerverified = TRUE WHERE user_id = $1',
-        [user.user_id]
+        `UPDATE users
+         SET name = COALESCE(NULLIF($1, ''), name),
+             avatar = COALESCE(NULLIF($2, ''), avatar),
+             istrackerverified = TRUE
+         WHERE user_id = $3`,
+        [name?.trim(), avatar?.trim(), user.user_id]
       );
+      user.name = name?.trim() || user.name;
     }
 
 
@@ -433,9 +546,15 @@ route.post('/google', async (req, res) => {
       if (user) {
 
         await pool.query(
-          'UPDATE users SET google_id = $1, auth_provider = $2, istrackerverified = TRUE WHERE user_id = $3',
-          [google_id, 'google', user.user_id]
+          `UPDATE users
+           SET google_id = $1, auth_provider = $2,
+               name = COALESCE(NULLIF($3, ''), name),
+               avatar = COALESCE(NULLIF($4, ''), avatar),
+               istrackerverified = TRUE
+           WHERE user_id = $5`,
+          [google_id, 'google', name?.trim(), avatar?.trim(), user.user_id]
         );
+        user.name = name?.trim() || user.name;
       } else {
 
         const newUserResult = await pool.query(
@@ -457,19 +576,13 @@ route.post('/google', async (req, res) => {
     }
 
 
-    const token = jwt.sign(
-      {
-        user_id: user.user_id,
-        email: user.email,
-        role: user.role
-      },
-      process.env.JWT_SECRET,
-      { expiresIn: '3d' }
-    );
+    const token = createAccessToken(user);
+    const refreshToken = await createRefreshToken(user.user_id, req);
 
     res.status(200).json({
       success: true,
       token,
+      refreshToken,
       user
     });
 

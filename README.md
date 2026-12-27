@@ -325,5 +325,89 @@ Student Name: Aaditya Sigdel
 Program: BSc (Hons) Computing
 Institution: Itahari International College
 
+## Backend engineering highlights
+
+ResolveNow includes production-oriented backend workflows designed to demonstrate practical API engineering:
+
+- JWT authentication with short-lived access tokens and rotating, revocable refresh tokens.
+- Role-based and object-level authorization for citizens, organizations, and administrators.
+- Transactional complaint lifecycle transitions with row locking and immutable status history.
+- Transactional complaint assignment with active-assignment constraints and notifications.
+- Authenticated Socket.IO connections with authorized user, conversation, and complaint rooms.
+- MIME/signature validation and image sanitization for uploaded evidence.
+- Paginated complaint APIs with bounded page sizes and filtering support.
+- Notification outbox processing with `SKIP LOCKED`, retries, failure tracking, and idempotent processing.
+- Health and readiness probes at `/health` and `/ready` for deployment monitoring.
+
+## Database migrations
+
+Run the SQL files in `migrations/` in numeric order against the PostgreSQL database:
+
+1. `000_core_schema.sql`
+2. `001_complaint_lifecycle.sql`
+3. `002_refresh_tokens.sql`
+4. `003_notification_outbox.sql`
+5. `004_complaint_sla.sql`
+6. `005_operational_indexes.sql`
+7. `006_outbox_idempotency.sql`
+8. `007_private_evidence.sql`
+9. `008_feed_indexes.sql`
+10. `009_organization_verification.sql`
+
+You can apply them with the configured database environment using `npm run migrate`. Take a database backup before applying production migrations and verify `/ready` afterward.
+
+## Docker development
+
+Start PostgreSQL and Redis locally with `docker compose -f docker-compose.dev.yml up -d`, configure the backend `.env` to use the local database and `REDIS_URL=redis://127.0.0.1:6379`, then run `npm run migrate` and `npm run dev`. The full API container stack can be started with `docker compose up --build`.
+
+The API container waits for PostgreSQL, applies numbered migrations automatically, and then starts the server.
+Docker Compose also starts Redis at `redis://redis:6379`; the API gracefully falls back to PostgreSQL when Redis is unavailable.
+When `REDIS_URL` is configured, Socket.IO uses the Redis adapter so realtime rooms work across multiple API instances.
+Authentication rate limiting also uses Redis when configured, keeping brute-force protection consistent across instances.
+
+## API documentation and CI
+
+The OpenAPI specification is available at `docs/openapi.yaml`. Backend tests and syntax validation run automatically through `.github/workflows/backend-ci.yml` on backend changes.
+The running API also serves it at `/docs/openapi.yaml`.
+The security design and production checklist are documented in `docs/SECURITY.md`.
+The service boundaries and request flow are documented in `docs/ARCHITECTURE.md`.
+The performance optimizations and measurement plan are documented in `docs/PERFORMANCE.md`.
+The release and rollback procedure is documented in `docs/DEPLOYMENT.md`.
+The project capabilities and verification summary are tracked in `CHANGELOG.md`.
+Run `npm run verify` for the complete backend test verification command.
+Request IDs are returned through `x-request-id`; lightweight request metrics are available at `/metrics`.
+The readiness response reports PostgreSQL status and whether optional Redis scaling support is available.
+Run `powershell -ExecutionPolicy Bypass -File scripts/smoke-test.ps1` for a repeatable local deployment smoke test.
+Import `docs/ResolveNow.postman_collection.json` into Postman for a ready-made demo and verification workflow.
+
+For production rollout, apply migrations in numeric order using a reviewed PostgreSQL migration tool or transaction-aware deployment job. Verify `/health` and `/ready` after deployment, then test login, refresh, assignment, status transition, and notification delivery flows.
+
 ## 15. License
 This project has been developed for academic purposes as part of a Final Year Project.
+## Production deployment
+
+Use `docker-compose.prod.yml` for a production-style local deployment. It requires
+environment variables instead of development credentials:
+
+```powershell
+$env:DB_NAME = "resolvenow"
+$env:DB_USER = "resolvenow"
+$env:DB_PASSWORD = "use-a-long-secret"
+$env:JWT_SECRET = "use-a-different-long-secret"
+$env:FRONTEND_URL = "https://your-frontend.example.com"
+docker compose -f docker-compose.prod.yml up --build -d
+```
+
+The API, PostgreSQL and Redis services have health checks. The API container runs
+database migrations before starting and exposes `/health`, `/ready` and `/metrics`.
+
+## Performance smoke test
+
+Run a repeatable readiness-latency check against a running API:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\perf-smoke.ps1 -Requests 50
+```
+
+This reports average, p95, minimum and maximum latency. It is a smoke benchmark,
+not a replacement for a representative load test with authenticated feed traffic.

@@ -5,15 +5,24 @@
   "main": "index.js",
   "scripts": {
     "test": "vitest run",
+    "verify": "npm test -- --run",
+    "lint": "eslint .",
+    "security:audit": "npm audit --omit=dev --audit-level=high",
+    "migrate": "node scripts/migrate.js",
+    "seed:test-users": "node scripts/seed-test-users.js",
     "dev": "nodemon --max-http-header-size=32768 src/index.js",
-    "start": "node --max-http-header-size=32768 src/index.js"
+    "start": "node --max-http-header-size=32768 src/index.js",
+    "perf:smoke": "powershell -ExecutionPolicy Bypass -File scripts/perf-smoke.ps1 -Requests 50",
+    "load:test": "node scripts/load-test.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@socket.io/redis-adapter": "^8.3.0",
     "bcrypt": "^6.0.0",
+    "cloudinary": "^2.11.0",
     "compression": "^1.8.1",
     "cors": "^2.8.6",
     "dotenv": "^17.2.3",
@@ -24,15 +33,19 @@
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.1.0",
     "node-cron": "^4.2.1",
-    "nodemailer": "^8.0.1",
+    "nodemailer": "^11.4.1",
     "pdfkit": "^0.13.0",
     "pg": "^8.16.3",
+    "rate-limit-redis": "^4.3.1",
+    "redis": "^5.12.5",
     "sharp": "^0.35.5",
     "socket.io": "^4.8.3",
     "socket.io-client": "^4.8.3"
   },
   "devDependencies": {
     "@vitest/ui": "^4.1.2",
+    "eslint": "^9.39.5",
+    "globals": "^16.5.0",
     "nodemon": "^3.1.11",
     "supertest": "^7.2.2",
     "vitest": "^4.1.2"

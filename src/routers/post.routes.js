@@ -3,6 +3,7 @@ const router = express.Router();
 const authenticateToken = require("../middleware/AuthMiddleware");
 const { getPostByFeed, getPostImageById } = require("../controllers/Post");
 const { detectImageMime } = require("../middleware/uploadSecurity");
+const { extractImageUrl } = require("../utils/cloudinary");
 
 
 // Get user feed
@@ -10,16 +11,22 @@ router.get("/feed", authenticateToken, async (req, res) => {
   try {
     const { lat, lng, page } = req.query;
 
-    if (!lat || !lng) {
+    if ((lat && !lng) || (!lat && lng)) {
       return res.status(400).json({
         success: false,
-        error: "Latitude and Longitude are required",
+        error: "Latitude and longitude must be provided together",
       });
     }
 
+    const parsedLat = lat === undefined ? null : Number(lat);
+    const parsedLng = lng === undefined ? null : Number(lng);
+    if ((parsedLat !== null && !Number.isFinite(parsedLat)) || (parsedLng !== null && !Number.isFinite(parsedLng))) {
+      return res.status(400).json({ success: false, error: "Invalid latitude or longitude" });
+    }
+
     const data = await getPostByFeed(
-      parseFloat(lat),
-      parseFloat(lng),
+      parsedLat,
+      parsedLng,
       parseInt(page) || 1
     );
 
@@ -53,6 +60,14 @@ router.get("/:id/image", authenticateToken, async (req, res) => {
       });
     }
 
+
+    const cloudinaryUrl = extractImageUrl(post.img_proof);
+    if (cloudinaryUrl) {
+      res.set({
+        "Cache-Control": "private, max-age=86400, stale-while-revalidate=3600",
+      });
+      return res.redirect(302, cloudinaryUrl);
+    }
 
     const imageBuffer = post.img_proof;
     const detectedMime = detectImageMime(imageBuffer) || "image/jpeg";

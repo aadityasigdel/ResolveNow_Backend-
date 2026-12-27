@@ -1,7 +1,7 @@
 const pool = require('../../db');
 
 //resolve complaint
-const resolveComplaint = async (complaintId, imgProof, requestingUserId) => {
+const resolveComplaint = async (complaintId, imgProof, requestingUserId, imgProofPublicId = null) => {
     const client = await pool.connect();
 
     try {
@@ -56,9 +56,9 @@ const resolveComplaint = async (complaintId, imgProof, requestingUserId) => {
 
         await client.query(
             `UPDATE complaint_report
-             SET img_proof = $1
+             SET img_proof = $1, img_proof_public_id = $3
              WHERE report_id = $2`,
-            [imgProof, reportId]
+            [imgProof, reportId, imgProofPublicId]
         );
 
 

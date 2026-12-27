@@ -22,6 +22,17 @@ const reportComplaint = async (complaintId, organizationId, reportedBy) => {
             throw new Error("Resolved complaints cannot be reported");
         }
 
+        const organization = await client.query(
+            `SELECT user_id FROM users
+             WHERE user_id = $1 AND role = 'organization'
+             AND organization_verification_status = 'verified'
+             AND is_active = TRUE AND is_blocked = FALSE`,
+            [organizationId]
+        );
+        if (organization.rowCount === 0) {
+            throw new Error("This organization is not verified or available");
+        }
+
       
         const exists = await client.query(
             `SELECT report_id 

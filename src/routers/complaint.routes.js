@@ -1,6 +1,5 @@
 const express = require("express");
 const router = express.Router();
-const multer = require("multer");
 const authenticateToken = require("../middleware/AuthMiddleware");
 const pool = require("../db");
 
@@ -106,6 +105,7 @@ const mapComplaintFlagError = (err) => {
 
 
 const { createUploadMiddleware } = require("../middleware/uploadSecurity");
+const { uploadImageAsset } = require("../utils/cloudinary");
 
 // Secure upload middleware for complaint creation (optional image)
 const uploadComplaintImage = createUploadMiddleware("img_proof", {
@@ -147,8 +147,26 @@ router.get("/all", authenticateToken, async (req, res) => {
 router.get("/user/:id", authenticateToken, async (req, res) => {
     try {
         const userId = Number(req.params.id);
+        const requesterId = Number(req.user.user_id || req.user.id);
         const page = parseInt(req.query.page) || 1;
         const limit = parseInt(req.query.limit) || 10;
+
+        if (!Number.isInteger(userId) || userId < 1) {
+            return res.status(400).json({ success: false, message: "Invalid user ID" });
+        }
+
+        if (page < 1 || limit < 1 || limit > 100) {
+            return res.status(400).json({ success: false, message: "Invalid pagination parameters" });
+        }
+
+        // Object-level authorization: the URL cannot be used to enumerate
+        // another citizen's private complaints.
+        if (requesterId !== userId && req.user.role !== "admin") {
+            return res.status(403).json({
+                success: false,
+                message: "You are not authorized to view these complaints",
+            });
+        }
 
         const data = await getComplaintsByUserId(userId, page, limit);
 
@@ -230,7 +248,9 @@ router.post(
                 });
             }
 
-            const normalizedPriority = typeof priority === "string" ? priority.trim() : "";
+            const normalizedPriority = typeof priority === "string" && priority.trim()
+                ? priority.trim()
+                : "Medium";
             if (!ALLOWED_PRIORITIES.has(normalizedPriority)) {
                 return res.status(400).json({
                     success: false,
@@ -278,7 +298,15 @@ router.post(
                 });
             }
 
-            const imgBuffer = req.file ? req.file.buffer : null;
+            let imgProofValue = null;
+            let imageAsset = null;
+            if (req.file?.buffer) {
+                imageAsset = await uploadImageAsset(
+                    req.file.buffer,
+                    "resolvenow/complaints"
+                );
+                imgProofValue = Buffer.from(imageAsset.secureUrl, "utf8");
+            }
 
             const data = await createComplaint({
                 title: trimmedTitle,
@@ -288,7 +316,8 @@ router.post(
                 address: typeof address === "string" ? address.trim() : address,
                 latitude: normalizedLatitude,
                 longitude: normalizedLongitude,
-                img_proof: imgBuffer, 
+                img_proof: imgProofValue,
+                img_proof_public_id: imageAsset?.publicId,
                 user_id: req.user.user_id,
             });
 
@@ -413,12 +442,17 @@ router.post(
                 });
             }
 
-            const imgBuffer = req.file.buffer;
+            const imageAsset = await uploadImageAsset(
+                req.file.buffer,
+                "resolvenow/resolutions"
+            );
+            const imgProofValue = Buffer.from(imageAsset.secureUrl, "utf8");
 
             const data = await resolveComplaint(
                 Number(complaintId),
-                imgBuffer,
-                req.user.user_id
+                imgProofValue,
+                req.user.user_id,
+                imageAsset.publicId
             );
 
             res.status(200).json({

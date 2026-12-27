@@ -3,7 +3,6 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const pool = require('../../src/db');
 const requireAdmin = require('../../src/middleware/AdminMiddleware');
-const authenticateToken = require('../../src/middleware/AuthMiddleware');
 
 // Setup dedicated express app with admin routes
 const app = express();
